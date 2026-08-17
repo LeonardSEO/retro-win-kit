@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+[[ "${1:-}" == -L ]] && printf 'GPU 0: Generic NVIDIA GPU\n'

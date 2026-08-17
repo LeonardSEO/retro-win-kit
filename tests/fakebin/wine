@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+printf 'prefix=%s arch=%s overrides=%s nvidia=%s dri=%s args=%s\n' \
+  "$WINEPREFIX" "$WINEARCH" "${WINEDLLOVERRIDES:-}" \
+  "${__NV_PRIME_RENDER_OFFLOAD:-}" "${DRI_PRIME:-}" "$*" >>"$RWK_TEST_TRACE"

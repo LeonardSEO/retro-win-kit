@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+RWK_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+RWK_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/retro-win-kit"
+RWK_STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/retro-win-kit"
+source "$RWK_ROOT/lib/common.sh"
+source "$RWK_ROOT/lib/gpu.sh"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  retrowinkit recipes
+  retrowinkit check <recipe> <source>
+  retrowinkit install <recipe> <source> [--skip-runtime]
+  retrowinkit run <recipe-id>
+  retrowinkit diagnose <recipe-id>
+  retrowinkit uninstall <recipe-id> [--purge]
+
+RetroWinKit never downloads or distributes commercial game files. The source
+must be a directory or archive supplied by the user.
+EOF
+}
+
+prepare_source() {
+  local recipe="$1" source_path="$2" stage="$3" subdir candidate
+  if [[ -d "$source_path" ]]; then
+    candidate="$source_path"
+  elif [[ -f "$source_path" ]]; then
+    command -v 7z >/dev/null 2>&1 || rwk_fail "7z is required for archives"
+    mkdir -p "$stage/extracted"
+    7z t "$source_path" >/dev/null || rwk_fail "archive integrity check failed"
+    7z x -y "-o$stage/extracted" "$source_path" >/dev/null
+    candidate="$stage/extracted"
+  else
+    rwk_fail "source does not exist: $source_path"
+  fi
+  subdir="$(rwk_recipe_get SOURCE_SUBDIR "$recipe")"
+  if [[ -n "$subdir" && -d "$candidate/$subdir" ]]; then candidate="$candidate/$subdir"; fi
+  printf '%s\n' "$candidate"
+}
+
+validate_payload() {
+  local recipe="$1" source_dir="$2" item
+  IFS=';' read -r -a items <<<"$(rwk_recipe_get REQUIRED_PATHS "$recipe")"
+  for item in "${items[@]}"; do
+    [[ -e "$source_dir/$item" ]] || rwk_fail "required game item is missing: $item"
+  done
+  [[ -f "$source_dir/$(rwk_recipe_get EXE "$recipe")" ]] || rwk_fail "game executable is missing"
+}
+
+command_recipes() {
+  local recipe
+  for recipe in "$RWK_ROOT"/recipes/*.conf; do
+    [[ -f "$recipe" ]] || continue
+    printf '%-30s %s\n' "$(rwk_recipe_get ID "$recipe")" "$(rwk_recipe_get NAME "$recipe")"
+  done
+}
+
+command_check() {
+  local recipe source_path stage source_dir
+  recipe="$(rwk_resolve_recipe "$1")"
+  source_path="$2"
+  rwk_validate_recipe "$recipe"
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/retrowinkit-check.XXXXXX")"
+  trap 'rm -rf -- "$stage"' RETURN
+  source_dir="$(prepare_source "$recipe" "$source_path" "$stage")"
+  validate_payload "$recipe" "$source_dir"
+  printf 'Ready: %s\n' "$(rwk_recipe_get NAME "$recipe")"
+  trap - RETURN
+  rm -rf -- "$stage"
+}
+
+install_core() {
+  local core="$RWK_BASE/core"
+  mkdir -p "$core/bin" "$core/lib"
+  install -m 0755 "$RWK_ROOT/bin/retrowinkit" "$core/bin/retrowinkit"
+  install -m 0644 "$RWK_ROOT/lib/common.sh" "$core/lib/common.sh"
+  install -m 0644 "$RWK_ROOT/lib/gpu.sh" "$core/lib/gpu.sh"
+}
+
+install_desktop() {
+  local id="$1" name="$2" desktop_file desktop_dir wrapper
+  desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/retrowinkit-$id.desktop"
+  desktop_dir="$(rwk_desktop_dir)"
+  wrapper="$HOME/.local/bin/retrowinkit-$id"
+  mkdir -p "$(dirname "$desktop_file")" "$desktop_dir" "$HOME/.local/bin"
+  printf '#!/usr/bin/env bash\nexec %q run %q\n' "$RWK_BASE/core/bin/retrowinkit" "$id" >"$wrapper"
+  chmod 0755 "$wrapper"
+  {
+    printf '[Desktop Entry]\nType=Application\n'
+    printf 'Name=%s\n' "$name"
+    printf 'Exec=%s\n' "$wrapper"
+    printf 'Icon=applications-games\nTerminal=false\nCategories=Game;\nStartupNotify=true\n'
+  } >"$desktop_file"
+  chmod 0644 "$desktop_file"
+  install -m 0755 "$desktop_file" "$desktop_dir/$name.desktop"
+  gio set "$desktop_dir/$name.desktop" metadata::trusted true >/dev/null 2>&1 || true
+  update-desktop-database "$(dirname "$desktop_file")" >/dev/null 2>&1 || true
+}
+
+command_install() {
+  local recipe source_path skip_runtime=0 stage source_dir id name game_root new_game prefix arch renderer
+  recipe="$(rwk_resolve_recipe "$1")"
+  source_path="$2"
+  [[ "${3:-}" != --skip-runtime ]] || skip_runtime=1
+  rwk_validate_recipe "$recipe"
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/retrowinkit-install.XXXXXX")"
+  trap 'rm -rf -- "$stage"' RETURN
+  source_dir="$(prepare_source "$recipe" "$source_path" "$stage")"
+  validate_payload "$recipe" "$source_dir"
+  id="$(rwk_recipe_get ID "$recipe")"
+  name="$(rwk_recipe_get NAME "$recipe")"
+  game_root="$RWK_BASE/games/$id"
+  prefix="$game_root/prefix"
+  mkdir -p "$game_root" "$RWK_STATE_BASE/$id"
+  exec 9>"$RWK_STATE_BASE/$id/app.lock"
+  flock -n 9 || rwk_fail "$name is running or being installed"
+  new_game="$game_root/game.new-$$"
+  mkdir -p "$new_game"
+  if command -v rsync >/dev/null 2>&1; then rsync -a "$source_dir/" "$new_game/"; else cp -R "$source_dir/." "$new_game/"; fi
+  rm -rf -- "$game_root/game.previous"
+  [[ ! -d "$game_root/game" ]] || mv "$game_root/game" "$game_root/game.previous"
+  mv "$new_game" "$game_root/game"
+  install -m 0644 "$recipe" "$game_root/recipe.conf"
+  install_core
+  arch="$(rwk_recipe_get ARCH "$recipe")"
+  if [[ "$skip_runtime" == 0 ]]; then
+    command -v wineboot >/dev/null 2>&1 || rwk_fail "Wine is not installed"
+    export WINEPREFIX="$prefix" WINEARCH="$arch" WINEDEBUG=-all
+    mkdir -p "$prefix"
+    timeout 120s wineboot -u
+    renderer="$(rwk_recipe_get RENDERER "$recipe")"
+    if [[ "$renderer" == dxvk ]]; then
+      command -v winetricks >/dev/null 2>&1 || rwk_fail "winetricks is required for DXVK"
+      timeout 300s winetricks -q dxvk
+    fi
+    timeout 15s wineserver -k >/dev/null 2>&1 || true
+  fi
+  install_desktop "$id" "$name"
+  trap - RETURN
+  rm -rf -- "$stage"
+  printf 'Installed: %s\n' "$name"
+}
+
+command_run() {
+  local recipe id name game_root game_dir prefix state exe overrides status renderer
+  recipe="$(rwk_resolve_recipe "$1")"
+  rwk_validate_recipe "$recipe"
+  id="$(rwk_recipe_get ID "$recipe")"
+  name="$(rwk_recipe_get NAME "$recipe")"
+  game_root="$RWK_BASE/games/$id"
+  game_dir="$game_root/game"
+  prefix="$game_root/prefix"
+  state="$RWK_STATE_BASE/$id"
+  exe="$game_dir/$(rwk_recipe_get EXE "$recipe")"
+  [[ -f "$exe" ]] || rwk_fail "installed executable is missing"
+  command -v wine >/dev/null 2>&1 || rwk_fail "Wine is not installed"
+  mkdir -p "$state/archive" "$state/dxvk" "$game_root/backups"
+  exec 9>"$state/app.lock"
+  flock -n 9 || rwk_fail "$name is already running"
+  rwk_backup_saves "$recipe" "$prefix" "$game_root/backups"
+  export WINEPREFIX="$prefix" WINEARCH="$(rwk_recipe_get ARCH "$recipe")"
+  export WINEDEBUG='-all,+seh' DXVK_LOG_LEVEL=info DXVK_LOG_PATH="$state/dxvk"
+  export DXVK_FRAME_RATE="$(rwk_recipe_get FRAME_LIMIT "$recipe")"
+  overrides="$(rwk_recipe_get DLL_OVERRIDES "$recipe")"
+  renderer="${RETROWINKIT_RENDERER:-$(rwk_recipe_get RENDERER "$recipe")}"
+  if [[ "$renderer" == opengl ]]; then overrides="${overrides:+$overrides;}d3d9=b"; fi
+  export WINEDLLOVERRIDES="$overrides"
+  rwk_configure_gpu
+  {
+    printf 'RetroWinKit run\nGame: %s\nRenderer: %s\nGenerated: ' "$name" "$renderer"
+    date -Is 2>/dev/null || date
+  } >"$state/last-run.log"
+  cd "$game_dir"
+  set +e
+  wine "$exe" >>"$state/last-run.log" 2>&1
+  status=$?
+  set -e
+  printf 'Exit status: %s\n' "$status" >>"$state/last-run.log"
+  cp "$state/last-run.log" "$state/archive/run-$(date +%Y%m%d-%H%M%S)-$$.log"
+  cp "$state/last-run.log" "$state/run-latest.log"
+  rwk_backup_saves "$recipe" "$prefix" "$game_root/backups"
+  exit "$status"
+}
+
+command_diagnose() {
+  local recipe id game_root state output command_name
+  recipe="$(rwk_resolve_recipe "$1")"
+  id="$(rwk_recipe_get ID "$recipe")"
+  game_root="$RWK_BASE/games/$id"
+  state="$RWK_STATE_BASE/$id"
+  output="$state/diagnostics-$(date +%Y%m%d-%H%M%S).txt"
+  mkdir -p "$state"
+  {
+    printf 'RetroWinKit diagnostics\nRecipe: %s\nGenerated: ' "$id"
+    date -Is 2>/dev/null || date
+    for command_name in 'uname -a' 'lspci -nnk' 'nvidia-smi' 'vulkaninfo --summary' 'glxinfo -B' 'wine --version' 'free -h'; do
+      printf '\n===== %s =====\n' "$command_name"
+      timeout 8s bash -c "$command_name" 2>&1 || printf '[unavailable or timed out]\n'
+    done
+    printf '\n===== latest run =====\n'
+    tail -n 200 "$state/run-latest.log" 2>/dev/null || true
+  } >"$output"
+  cp "$output" "$state/diagnostics-latest.txt"
+  printf '%s\n' "$output"
+}
+
+command_uninstall() {
+  local id="$1" purge="${2:-}" game_root name desktop
+  game_root="$RWK_BASE/games/$id"
+  [[ -f "$game_root/recipe.conf" ]] || rwk_fail "game is not installed: $id"
+  name="$(rwk_recipe_get NAME "$game_root/recipe.conf")"
+  desktop="$(rwk_desktop_dir)/$name.desktop"
+  rm -f "$HOME/.local/bin/retrowinkit-$id" \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/applications/retrowinkit-$id.desktop" "$desktop"
+  if [[ "$purge" == --purge ]]; then rm -rf -- "$game_root" "$RWK_STATE_BASE/$id"; fi
+  printf 'Removed launcher for %s. Data preserved unless --purge was used.\n' "$name"
+}
+
+case "${1:-}" in
+  recipes) command_recipes ;;
+  check) [[ $# -eq 3 ]] || { usage; exit 2; }; command_check "$2" "$3" ;;
+  install) [[ $# -ge 3 ]] || { usage; exit 2; }; command_install "$2" "$3" "${4:-}" ;;
+  run) [[ $# -eq 2 ]] || { usage; exit 2; }; command_run "$2" ;;
+  diagnose) [[ $# -eq 2 ]] || { usage; exit 2; }; command_diagnose "$2" ;;
+  uninstall) [[ $# -ge 2 ]] || { usage; exit 2; }; command_uninstall "$2" "${3:-}" ;;
+  *) usage; exit 2 ;;
+esac

@@ -1,0 +1,21 @@
+# Local game material and generated state must never be committed.
+game/
+games/
+prefix/
+saves/
+logs/
+artifacts/
+*.exe
+*.dll
+*.asi
+*.7z
+*.zip
+*.rar
+*.iso
+*.bin
+*.ico
+*.key
+*.pem
+*.bak
+.env
+.DS_Store
