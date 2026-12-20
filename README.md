@@ -80,6 +80,6 @@ See [Writing recipes](docs/recipes.md), [legal boundaries](docs/legal.md), and
 
 ## License
 
-RetroWinKit source code is available under the [MIT License](LICENSE).
+RetroWinKit source code is available under the [MITNC-1.0 License](LICENSE).
 Third-party tools such as Wine, Winetricks, DXVK, and UMU retain their own
 licenses and are not bundled here.
